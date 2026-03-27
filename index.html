@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Maze Runner Platformer</title>
+    <style>
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #222;
+            overflow: hidden; /* Prevent scrollbars if canvas is slightly off */
+        }
+        canvas {
+            border: 1px solid white;
+            background-color: black; /* Canvas background */
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas" width="1200" height="600"></canvas>
+
+    <script>
+        // --- Get Canvas and Context ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        // --- Constants ---
+        const SCREEN_WIDTH = canvas.width;
+        const SCREEN_HEIGHT = canvas.height;
+        const GROUND_HEIGHT = 60;
+        const PLAYER_SIZE = 30;
+        const WALL_THICKNESS = 5;
+
+        // Colors
+        const COLOR_WHITE = '#FFFFFF';
+        const COLOR_BLACK = '#000000';
+        const COLOR_RED = '#D32F2F'; // Material Red slightly darker
+        const COLOR_BLUE = '#42A5F5'; // Material Blue
+        const COLOR_GREY = '#9E9E9E'; // Ground color
+        const COLOR_DARK_GREY = '#505050'; // Wall color
+
+        // Player Physics & Movement
+        const PLAYER_HORIZ_SPEED = 200; // Pixels per second
+        const GRAVITY = 800;           // Pixels per second squared
+        const JUMP_INITIAL_VELOCITY = -270; // Approx 45px jump height with GRAVITY=800
+        const MAX_FALL_SPEED = 600;
+
+        // Obstacle Settings
+        const OBSTACLE_BASE_SPEED = 30;
+        const OBSTACLE_SPAWN_RATE_INITIAL = 4.0; // Seconds
+        const OBSTACLE_SPAWN_RATE_DECREASE = 0.1;
+        const MIN_OBSTACLE_SPAWN_RATE = 1.5;
+        const OBSTACLE_MIN_GAP = 200; // Min pixels between obstacles
+
+        // Gameplay
+        const PLAYER_LIVES = 3;
+        const RESPAWN_INVULNERABILITY_DURATION = 3000; // milliseconds
+
+        // --- Game State ---
+        let keysPressed = {};
+        let gameStartTime = 0;
+        let lastTime = 0;
+        let gameTime = 0;
+        let gameState = "playing"; // "playing", "game_over"
+        let winner = null;
+        let player1, player2;
+        let obstacles = [];
+        let allWalls = []; // Store all wall objects for simpler collision check
+        let lastObstacleSpawnTime = 0;
+        let obstacleSpawnRate = OBSTACLE_SPAWN_RATE_INITIAL;
+        let currentObstacleSpeed = OBSTACLE_BASE_SPEED;
+
+        // --- Utility Functions ---
+        function randomInt(min, max) {
+            return Math.floor(Math.random() * (max - min + 1)) + min;
+        }
+
+        function checkCollision(rect1, rect2) {
+             // Simple AABB collision check
+            return (
+                rect1.x < rect2.x + rect2.width &&
+                rect1.x + rect1.width > rect2.x &&
+                rect1.y < rect2.y + rect2.height &&
+                rect1.y + rect1.height > rect2.y
+            );
+        }
+
+        // --- Classes ---
+
+        class Player {
+            constructor(x, y, color, keyUp, keyLeft, keyRight) {
+                this.x = x;
+                this.y = y;
+                this.width = PLAYER_SIZE;
+                this.height = PLAYER_SIZE;
+                this.color = color;
+                this.keys = { up: keyUp, left: keyLeft, right: keyRight };
+
+                this.vx = 0;
+                this.vy = 0;
+                // No explicit acceleration variable here, applying gravity directly to velocity
+
+                this.lives = PLAYER_LIVES;
+                this.onGround = false;
+                this.canJump = true;
+
+                this.invulnerable = false;
+                this.invulnerableEndTime = 0;
+                this.blinkTimer = 0;
+                this.visible = true;
+            }
+
+            getRect() {
+                return { x: this.x, y: this.y, width: this.width, height: this.height };
+            }
+
+            jump() {
+                if (this.onGround) {
+                    this.vy = JUMP_INITIAL_VELOCITY;
+                    this.onGround = false;
+                }
+            }
+
+            respawn() {
+                this.x = SCREEN_WIDTH / 2 - this.width / 2;
+                this.y = 0; // Start at top-center
+                this.vx = 0;
+                this.vy = 0;
+                this.invulnerable = true;
+                this.invulnerableEndTime = Date.now() + RESPAWN_INVULNERABILITY_DURATION;
+                this.visible = true;
+            }
+
+            loseLife() {
+                this.lives--;
+                if (this.lives > 0) {
+                    this.respawn();
+                }
+                // Game over check handled by the main game logic
+            }
+
+            update(dt, keysPressed, walls, otherPlayer, obstacleSpeed) {
+                 const now = Date.now();
+                if (this.invulnerable) {
+                    if (now > this.invulnerableEndTime) {
+                        this.invulnerable = false;
+                        this.visible = true;
+                    } else {
+                        // Blink effect
+                        this.blinkTimer += dt * 1000; // ms
+                        if (this.blinkTimer > 100) { // Blink every 100ms
+                            this.visible = !this.visible;
+                            this.blinkTimer = 0;
+                        }
+                    }
+                } else {
+                     this.visible = true; // Ensure visibility if not invulnerable
+                }
+
+                // --- Input Handling ---
+                let targetVx = 0;
+                if (keysPressed[this.keys.left]) {
+                    targetVx -= PLAYER_HORIZ_SPEED;
+                }
+                if (keysPressed[this.keys.right]) {
+                    targetVx += PLAYER_HORIZ_SPEED;
+                }
+                this.vx = targetVx; // Direct velocity for simplicity
+
+                if (keysPressed[this.keys.up]) {
+                    if (this.canJump) {
+                        this.jump();
+                        this.canJump = false;
+                    }
+                } else {
+                    this.canJump = true;
+                }
+
+                // --- Physics Update ---
+                // Apply gravity
+                this.vy += GRAVITY * dt;
+
+                // Limit fall speed
+                this.vy = Math.min(this.vy, MAX_FALL_SPEED);
+
+                // Apply obstacle push
+                this.x -= obstacleSpeed * dt;
+
+                // Update position based on velocity
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+
+                // --- Collision Detection & Resolution ---
+                this.onGround = false; // Assume not on ground
+
+                // Ground Collision
+                if (this.y + this.height > SCREEN_HEIGHT - GROUND_HEIGHT) {
+                    this.y = SCREEN_HEIGHT - GROUND_HEIGHT - this.height;
+                    this.vy = 0;
+                    this.onGround = true;
+                }
+
+                // Wall Collision (Iterate through all walls)
+                for (const wall of walls) {
+                    const playerRect = this.getRect();
+                    const wallRect = wall.getRect();
+
+                    if (checkCollision(playerRect, wallRect)) {
+                         const prevX = this.x - this.vx * dt; // Approx previous position
+                         const prevY = this.y - this.vy * dt;
+
+                        // Horizontal collision resolution
+                        if (this.vx !== 0 && (prevY + this.height > wallRect.y && prevY < wallRect.y + wallRect.height) ) { // Check if y-overlap existed in previous frame too
+                            if (this.vx > 0 && this.x + this.width > wallRect.x && prevX + this.width <= wallRect.x) { // Moving right
+                                this.x = wallRect.x - this.width;
+                                this.vx = 0;
+                             } else if (this.vx < 0 && this.x < wallRect.x + wallRect.width && prevX >= wallRect.x + wallRect.width) { // Moving left
+                                this.x = wallRect.x + wallRect.width;
+                                this.vx = 0;
+                            }
+                        }
+
+                        // Vertical collision resolution
+                        if (this.vy !== 0 && (prevX + this.width > wallRect.x && prevX < wallRect.x + wallRect.width)) { // Check if x-overlap existed
+                            if (this.vy > 0 && this.y + this.height > wallRect.y && prevY + this.height <= wallRect.y) { // Falling onto wall
+                                this.y = wallRect.y - this.height;
+                                this.vy = 0;
+                                this.onGround = true; // Can jump from walls
+                            } else if (this.vy < 0 && this.y < wallRect.y + wallRect.height && prevY >= wallRect.y + wallRect.height) { // Jumping into underside
+                                this.y = wallRect.y + wallRect.height;
+                                this.vy *= -0.3; // Bounce off slightly
+                             }
+                        }
+                    }
+                }
+
+
+                // Player-Player Collision (Simple Push/Overlap Prevention)
+                const selfRect = this.getRect();
+                const otherRect = otherPlayer.getRect();
+                 if (this !== otherPlayer && checkCollision(selfRect, otherRect)) {
+                    const deltaX = (selfRect.x + selfRect.width / 2) - (otherRect.x + otherRect.width / 2);
+                    const deltaY = (selfRect.y + selfRect.height / 2) - (otherRect.y + otherRect.height / 2);
+                    const totalWidth = (selfRect.width + otherRect.width) / 2;
+                    const totalHeight = (selfRect.height + otherRect.height) / 2;
+                    const overlapX = totalWidth - Math.abs(deltaX);
+                    const overlapY = totalHeight - Math.abs(deltaY);
+
+
+                    if (overlapX > 0 && overlapY > 0) {
+                        // Resolve based on minimum overlap
+                        if (overlapX < overlapY) {
+                             const move = overlapX / 2;
+                            if (deltaX > 0) { // Self is right
+                                this.x += move;
+                                otherPlayer.x -= move;
+                            } else { // Self is left
+                                this.x -= move;
+                                otherPlayer.x += move;
+                            }
+                            this.vx = 0; // Stop horizontal on simple collision
+                            otherPlayer.vx = 0;
+                        } else {
+                            const move = overlapY / 2;
+                            if (deltaY > 0) { // Self is below
+                                this.y += move;
+                                otherPlayer.y -= move;
+                                if (this.vy >= 0) { // Landed on other
+                                    this.vy = 0; this.onGround = true;
+                                }
+                           } else { // Self is above
+                                this.y -= move;
+                                otherPlayer.y += move;
+                                if (otherPlayer.vy >= 0) { // Other landed on self
+                                    otherPlayer.vy = 0; otherPlayer.onGround = true;
+                                }
+                             }
+                        }
+                    }
+                 }
+
+
+                // Screen Boundary Check (Left edge death)
+                if (this.x + this.width < 0) {
+                    if (!this.invulnerable) {
+                        this.loseLife();
+                    }
+                 }
+
+                 // Prevent going too far right (optional)
+                 if (this.x + this.width > SCREEN_WIDTH) {
+                     this.x = SCREEN_WIDTH - this.width;
+                     this.vx = 0;
+                 }
+
+                 // Keep player above ground (final safety check)
+                if (this.y + this.height > SCREEN_HEIGHT - GROUND_HEIGHT) {
+                    this.y = SCREEN_HEIGHT - GROUND_HEIGHT - this.height;
+                     if (this.vy > 0) this.vy = 0; // Only stop if moving down
+                    this.onGround = true;
+                }
+                 // Prevent going above screen top
+                 if (this.y < 0) {
+                     this.y = 0;
+                     if (this.vy < 0) this.vy = 0; // Stop upward movement if hitting ceiling
+                 }
+            }
+
+            draw(ctx) {
+                if (this.visible) {
+                    ctx.fillStyle = this.color;
+                    ctx.fillRect(this.x, this.y, this.width, this.height);
+                }
+            }
+        }
+
+        class Wall {
+             constructor(x, y, width, height) {
+                this.x = x;
+                this.y = y;
+                this.width = width;
+                this.height = height;
+                this.color = COLOR_DARK_GREY;
+            }
+
+            getRect() {
+                return { x: this.x, y: this.y, width: this.width, height: this.height };
+            }
+
+            update(dt, speed) {
+                this.x -= speed * dt;
+            }
+
+            draw(ctx) {
+                 ctx.fillStyle = this.color;
+                 ctx.fillRect(this.x, this.y, this.width, this.height);
+            }
+        }
+
+        class Obstacle {
+             constructor(startX, gameTime) {
+                this.walls = []; // Array of Wall objects
+                this.speed = OBSTACLE_BASE_SPEED; // Could vary later
+                this.generateStructure(startX, gameTime);
+                this.rightEdge = this.calculateRightEdge(); // Store rightmost edge
+            }
+
+             generateStructure(startX, gameTime) {
+                const playableHeight = SCREEN_HEIGHT - GROUND_HEIGHT;
+                const minPathWidth = 70; // Vertical space inside mazes
+
+                let currentX = startX; // Use startX provided
+
+                // Tier 1: Simple lines (0-15 seconds)
+                if (gameTime < 15) {
+                    const wallHeight = 30;
+                    const wallY = randomInt(0, playableHeight - WALL_THICKNESS); // Position top edge
+                    const wallWidth = randomInt(100, 300);
+                    this.walls.push(new Wall(currentX, wallY, wallWidth, WALL_THICKNESS));
+                }
+                // Tier 2: Multiple lines, dead ends (15-30 seconds)
+                else if (gameTime < 30) {
+                    const numLines = randomInt(2, 3);
+                    const obstacleWidth = randomInt(150, 400);
+                    let lastY = -1000; // Ensure first gap check passes
+                    for (let i = 0; i < numLines; i++) {
+                        let wallY = randomInt(0, playableHeight - WALL_THICKNESS);
+                        // Ensure minimum gap between horizontal lines
+                        while (Math.abs(wallY - lastY) < minPathWidth && lastY > -100) {
+                            wallY = randomInt(0, playableHeight - WALL_THICKNESS);
+                        }
+                        this.walls.push(new Wall(currentX, wallY, obstacleWidth, WALL_THICKNESS));
+                        lastY = wallY;
+                    }
+
+                    // Maybe add a vertical wall for a dead end
+                    if (Math.random() < 0.4 && this.walls.length > 0) {
+                        const vWallHeight = randomInt(minPathWidth, minPathWidth * 2);
+                        const anchorWall = this.walls[randomInt(0, this.walls.length - 1)];
+                        let vWallY = (Math.random() < 0.5) ? anchorWall.y - vWallHeight : anchorWall.y + WALL_THICKNESS;
+                        vWallY = Math.max(0, Math.min(vWallY, playableHeight - vWallHeight)); // Clamp
+                        const vWallX = anchorWall.x + randomInt(0, anchorWall.width - WALL_THICKNESS);
+                        this.walls.push(new Wall(vWallX, vWallY, WALL_THICKNESS, vWallHeight));
+                    }
+                }
+                // Tier 3: Taller, more maze-like (30-60 seconds)
+                else if (gameTime < 60) {
+                    const obstacleWidth = randomInt(200, 500);
+                    const complexity = randomInt(3, 5); // Segments
+                    for (let i = 0; i < complexity; i++) {
+                        const segWidth = obstacleWidth / complexity;
+                        const segHeight = randomInt(minPathWidth, playableHeight * 0.6);
+                        const segY = randomInt(0, playableHeight - segHeight);
+
+                        const hWallY1 = segY;
+                        const hWallY2 = segY + segHeight - WALL_THICKNESS;
+                        this.walls.push(new Wall(currentX, hWallY1, segWidth, WALL_THICKNESS));
+                        this.walls.push(new Wall(currentX, hWallY2, segWidth, WALL_THICKNESS));
+
+                        if (i < complexity - 1 && Math.random() < 0.7) {
+                            const vWallX = currentX + segWidth - WALL_THICKNESS;
+                            const gapSize = (Math.random() < 0.6) ? randomInt(minPathWidth, minPathWidth + 30) : 0;
+                            if (gapSize > 0 && segHeight > gapSize) {
+                                const gapY = randomInt(segY, segY + segHeight - gapSize);
+                                this.walls.push(new Wall(vWallX, segY, WALL_THICKNESS, gapY - segY));
+                                this.walls.push(new Wall(vWallX, gapY + gapSize, WALL_THICKNESS, Math.max(0, (segY + segHeight) - (gapY + gapSize))));
+                            } else {
+                                this.walls.push(new Wall(vWallX, segY, WALL_THICKNESS, segHeight));
+                            }
+                        }
+                        currentX += segWidth;
+                    }
+                }
+                // Tier 4+: More complex (60+ seconds)
+                else {
+                    const obstacleWidth = randomInt(300, 600);
+                    const complexity = randomInt(5, 8);
+                    for (let i = 0; i < complexity; i++) {
+                        const segWidth = obstacleWidth / complexity;
+                        const segHeight = randomInt(minPathWidth * 1.5, playableHeight * 0.8);
+                        const segY = randomInt(0, playableHeight - segHeight);
+
+                        const hWallY1 = segY;
+                        const hWallY2 = segY + segHeight - WALL_THICKNESS;
+                        this.walls.push(new Wall(currentX, hWallY1, segWidth, WALL_THICKNESS));
+                        this.walls.push(new Wall(currentX, hWallY2, segWidth, WALL_THICKNESS));
+
+                        if (i < complexity - 1 && Math.random() < 0.85) {
+                            const vWallX = currentX + segWidth - WALL_THICKNESS;
+                            const gapSize = (Math.random() < 0.4) ? randomInt(minPathWidth, minPathWidth + 20) : 0;
+                             if (gapSize > 0 && segHeight > gapSize) {
+                                const gapY = randomInt(segY, segY + segHeight - gapSize);
+                                this.walls.push(new Wall(vWallX, segY, WALL_THICKNESS, gapY - segY));
+                                this.walls.push(new Wall(vWallX, gapY + gapSize, WALL_THICKNESS, Math.max(0, (segY + segHeight) - (gapY + gapSize))));
+                            } else {
+                                this.walls.push(new Wall(vWallX, segY, WALL_THICKNESS, segHeight));
+                            }
+                         }
+                        currentX += segWidth;
+                    }
+                }
+            }
+
+            calculateRightEdge() {
+                 if (this.walls.length === 0) return -Infinity;
+                 return Math.max(...this.walls.map(w => w.x + w.width));
+            }
+
+            update(dt) {
+                let alive = false;
+                this.walls.forEach(wall => {
+                    wall.update(dt, this.speed);
+                    if (wall.x + wall.width > 0) { // Check if wall is still potentially visible
+                        alive = true;
+                    }
+                });
+                // Update the cached right edge after moving walls
+                this.rightEdge = this.calculateRightEdge();
+                 return alive; // Return true if the obstacle still has parts on/near screen
+             }
+
+            draw(ctx) {
+                this.walls.forEach(wall => wall.draw(ctx));
+            }
+        }
+
+
+        // --- Game Functions ---
+
+        function initGame() {
+             keysPressed = {};
+             gameState = "playing";
+             winner = null;
+             gameStartTime = Date.now();
+             lastTime = performance.now(); // Use performance.now() for higher precision dt
+             gameTime = 0;
+             obstacles = [];
+             allWalls = [];
+             lastObstacleSpawnTime = 0; // Reset spawn timer
+             obstacleSpawnRate = OBSTACLE_SPAWN_RATE_INITIAL;
+             currentObstacleSpeed = OBSTACLE_BASE_SPEED;
+
+             const player1StartX = SCREEN_WIDTH / 2 - PLAYER_SIZE - 20;
+             const player2StartX = SCREEN_WIDTH / 2 + 20;
+             const startY = SCREEN_HEIGHT - GROUND_HEIGHT - PLAYER_SIZE; // Place on ground
+
+             player1 = new Player(player1StartX, startY, COLOR_RED, 'KeyW', 'KeyA', 'KeyD');
+             player2 = new Player(player2StartX, startY, COLOR_BLUE, 'ArrowUp', 'ArrowLeft', 'ArrowRight');
+        }
+
+        function spawnObstacle() {
+            const now = Date.now();
+            const timeSinceLastSpawn = (now - lastObstacleSpawnTime) / 1000.0;
+
+            // Difficulty scaling for spawn rate
+            obstacleSpawnRate = Math.max(MIN_OBSTACLE_SPAWN_RATE, OBSTACLE_SPAWN_RATE_INITIAL - (gameTime * 0.01));
+
+            const requiredGap = OBSTACLE_MIN_GAP; // + currentObstacleSpeed * obstacleSpawnRate; // Base gap is often enough
+
+            // Find the rightmost edge of the last obstacle
+            const lastObstacleRightEdge = obstacles.length > 0 ? obstacles[obstacles.length - 1].rightEdge : -Infinity;
+
+            const canSpawnBasedOnSpace = obstacles.length === 0 || lastObstacleRightEdge < SCREEN_WIDTH - requiredGap;
+            const canSpawnBasedOnTime = timeSinceLastSpawn >= obstacleSpawnRate;
+
+             if (canSpawnBasedOnTime && canSpawnBasedOnSpace) {
+                const newObstacle = new Obstacle(SCREEN_WIDTH, gameTime);
+                obstacles.push(newObstacle);
+                allWalls.push(...newObstacle.walls); // Add new walls to the global list
+                lastObstacleSpawnTime = now;
+            }
+        }
+
+        function checkGameOver() {
+            if (player1.lives <= 0 && player2.lives > 0) {
+                gameState = "game_over";
+                winner = "BLUE";
+            } else if (player2.lives <= 0 && player1.lives > 0) {
+                gameState = "game_over";
+                winner = "RED";
+            } else if (player1.lives <= 0 && player2.lives <= 0) {
+                gameState = "game_over";
+                winner = "NOBODY"; // Draw
+            }
+        }
+
+         function update(dt) {
+             gameTime = (Date.now() - gameStartTime) / 1000.0;
+
+            // Update Players
+            player1.update(dt, keysPressed, allWalls, player2, currentObstacleSpeed);
+            player2.update(dt, keysPressed, allWalls, player1, currentObstacleSpeed);
+
+            // Update Obstacles and prune old walls/obstacles
+             const activeObstacles = [];
+             const activeWalls = [];
+             obstacles.forEach(obstacle => {
+                 if (obstacle.update(dt)) { // update returns true if still relevant
+                     activeObstacles.push(obstacle);
+                     activeWalls.push(...obstacle.walls.filter(w => w.x + w.width > 0)); // Keep walls still on screen
+                 }
+             });
+             obstacles = activeObstacles;
+             allWalls = activeWalls; // Replace wall list with only active ones
+
+             // Spawn new obstacles
+             spawnObstacle();
+
+             // Check for game over condition
+             checkGameOver();
+         }
+
+         function drawUI() {
+            ctx.font = "24px Arial";
+            // Player 1 Lives
+            ctx.fillStyle = player1.color;
+            ctx.textAlign = 'left';
+            ctx.fillText(`Lives: ${player1.lives}`, 10, 30);
+
+            // Player 2 Lives
+            ctx.fillStyle = player2.color;
+            ctx.textAlign = 'right';
+            ctx.fillText(`Lives: ${player2.lives}`, SCREEN_WIDTH - 10, 30);
+
+             // Game Timer (Optional)
+             ctx.fillStyle = COLOR_WHITE;
+             ctx.textAlign = 'center';
+             ctx.fillText(`Time: ${Math.floor(gameTime)}`, SCREEN_WIDTH / 2, 30);
+         }
+
+         function drawWinScreen() {
+            // Semi-transparent overlay
+            ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+            ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+            ctx.font = "60px Arial";
+            ctx.textAlign = "center";
+            const winTextStr = winner === "NOBODY" ? "DRAW!" : `${winner} WINS!`;
+            const winColor = winner === "RED" ? COLOR_RED : (winner === "BLUE" ? COLOR_BLUE : COLOR_WHITE);
+
+            ctx.fillStyle = winColor;
+            ctx.fillText(winTextStr, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 30);
+
+            ctx.font = "30px Arial";
+            ctx.fillStyle = COLOR_WHITE;
+            ctx.fillText("Press 'R' to Restart or ESC to Quit", SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 + 30);
+         }
+
+        function draw() {
+            // Clear canvas
+            ctx.fillStyle = COLOR_BLACK;
+            ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+
+            // Draw Ground
+            ctx.fillStyle = COLOR_GREY;
+            ctx.fillRect(0, SCREEN_HEIGHT - GROUND_HEIGHT, SCREEN_WIDTH, GROUND_HEIGHT);
+
+            // Draw Obstacles
+             obstacles.forEach(obstacle => obstacle.draw(ctx));
+            // Optionally draw all walls directly if preferred:
+            // allWalls.forEach(wall => wall.draw(ctx));
+
+
+            // Draw Players
+            player1.draw(ctx);
+            player2.draw(ctx);
+
+            // Draw UI
+            drawUI();
+
+             // Draw Win Screen if applicable
+            if (gameState === "game_over") {
+                drawWinScreen();
+            }
+        }
+
+        // --- Game Loop ---
+        function gameLoop(timestamp) {
+            // Calculate delta time (in seconds)
+            const dt = (timestamp - lastTime) / 1000.0;
+            lastTime = timestamp;
+
+            if (gameState === "playing") {
+                 update(dt);
+             }
+            // Handle restart/quit input regardless of state AFTER update
+             if (keysPressed['KeyR'] && gameState === "game_over") {
+                 initGame(); // Restart
+             }
+             if (keysPressed['Escape']) {
+                 // In a real scenario, you might want a pause menu or confirmation
+                 // For now, we just stop the loop (can't easily "quit" a browser tab)
+                 console.log("Game loop stopped by Escape key.");
+                 return; // Stop requesting new frames
+             }
+
+            draw();
+
+            requestAnimationFrame(gameLoop); // Request the next frame
+        }
+
+        // --- Event Listeners ---
+        window.addEventListener('keydown', (e) => {
+            keysPressed[e.code] = true;
+            // Prevent browser scrolling for arrow keys and space
+            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+                 e.preventDefault();
+            }
+        });
+
+        window.addEventListener('keyup', (e) => {
+            keysPressed[e.code] = false;
+        });
+
+        // --- Start Game ---
+        initGame(); // Initialize everything
+        requestAnimationFrame(gameLoop); // Start the loop
+
+    </script>
+</body>
+</html>
